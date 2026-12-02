@@ -81,7 +81,9 @@ class GeneralHook(private val module: MainModule) {
                 }
                 result
             }
-            module.logd(Log.INFO, MainModule.TAG, "✔ 全界面导航条沉浸 Hook 已安装（fork 定制）")
+            // WARN 级：Release 构建的日志闸只放行 WARN 以上（Logs.shouldLog），
+            // 用 INFO 这行在真机日志里永远看不见（v0.10.4 教训）。
+            module.logd(Log.WARN, MainModule.TAG, "✔ 全界面导航条沉浸 Hook 已安装（fork 定制）")
         } catch (t: Throwable) {
             module.logd(Log.ERROR, MainModule.TAG, "✘ 全界面导航条沉浸 Hook 失败", t)
         }
@@ -94,7 +96,13 @@ class GeneralHook(private val module: MainModule) {
         val name = activity.javaClass.name.lowercase()
         val appletLike = APPLET_KEYWORDS.any { name.contains(it) }
         val mediaLike = MEDIA_KEYWORDS.any { name.contains(it) }
-        if (appletLike) {
+        // fork 定制（v0.10.4）：小黑盒「小程序」是 heybox-h5 的 H5 工具页
+        // （分享页实证），宿主是通用 WebView 容器，类名不含 v0.10.3 的
+        // 任何关键词，上一版只拿到轻量档（只透明不清 inset）而留实色带。
+        // 改为按视图内容定档：decor 里有占大半屏的 WebView 即按小程序档
+        // 做全量沉浸，不再只靠类名猜。
+        val webLike = !appletLike && !mediaLike && hasFullScreenWebView(activity)
+        if (appletLike || webLike) {
             // fork 定制（v0.10.3）：小程序页与主界面同级做全量沉浸。
             // 小程序容器（WebView 壳）走轻量沉浸时内容不往导航条下铺，
             // 底部呈实色带；全量版透明导航条 + 清导航条 inset 才铺到底。
@@ -105,7 +113,62 @@ class GeneralHook(private val module: MainModule) {
         } else {
             LiquidGlassInstaller.applyImmersiveLite(activity)
         }
-        logTierOnce(activity, appletLike, mediaLike)
+        logTier(activity, appletLike, mediaLike, webLike)
+    }
+
+    /** decor 里是否有 WebView（任意尺寸），用于决定要不要排延迟重判。 */
+    private fun containsWebView(activity: Activity): Boolean {
+        return try {
+            val decor = activity.window?.decorView ?: return false
+            val stack = ArrayDeque<View>()
+            stack.addLast(decor)
+            var guard = 0
+            var found = false
+            while (stack.isNotEmpty() && guard++ < 600) {
+                val v = stack.removeLast()
+                if (v.javaClass.name.contains("WebView")) {
+                    found = true
+                    break
+                }
+                if (v is android.view.ViewGroup) {
+                    for (i in 0 until v.childCount) stack.addLast(v.getChildAt(i))
+                }
+            }
+            found
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** decor 里是否有占大半屏的 WebView（全页 H5 容器的特征）。 */
+    private fun hasFullScreenWebView(activity: Activity): Boolean {
+        return try {
+            val decor = activity.window?.decorView ?: return false
+            val dw = decor.width
+            val dh = decor.height
+            if (dw <= 0 || dh <= 0) {
+                return false
+            }
+            val stack = ArrayDeque<View>()
+            stack.addLast(decor)
+            var guard = 0
+            var found = false
+            while (stack.isNotEmpty() && guard++ < 600) {
+                val v = stack.removeLast()
+                if (v.javaClass.name.contains("WebView") &&
+                    v.width >= dw * 0.85 && v.height >= dh * 0.5
+                ) {
+                    found = true
+                    break
+                }
+                if (v is android.view.ViewGroup) {
+                    for (i in 0 until v.childCount) stack.addLast(v.getChildAt(i))
+                }
+            }
+            found
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     private fun isAppletLike(activity: Activity): Boolean {
@@ -113,24 +176,33 @@ class GeneralHook(private val module: MainModule) {
         return APPLET_KEYWORDS.any { name.contains(it) }
     }
 
-    /** 每个 Activity 类只打一次分级结果，方便从日志定位小程序宿主类名。 */
-    private fun logTierOnce(activity: Activity, appletLike: Boolean, mediaLike: Boolean) {
+    /**
+     * 分级结果打点（v0.10.4 改）：同一类档位变化时才打，避免 onResume
+     * 时 decor 还没量出尺寸、先误判轻量后不再出声。必须用 WARN——
+     * Release 构建 Logs.shouldLog 只放行 WARN 以上，v0.10.3 用 INFO
+     * 打的这一行在真机日志里根本不存在，上一轮等于盲飞。
+     */
+    private fun logTier(
+        activity: Activity, appletLike: Boolean, mediaLike: Boolean, webLike: Boolean
+    ) {
         val cls = activity.javaClass.name
-        if (!TIER_LOGGED_CLASSES.add(cls)) {
-            return
-        }
         val tier = when {
-            appletLike -> "全量(小程序)"
+            appletLike -> "全量(小程序关键词)"
+            webLike -> "全量(全屏WebView)"
             mediaLike -> "全量(媒体页)"
             else -> "轻量"
         }
+        if (TIER_LOGGED[cls] == tier) {
+            return
+        }
+        TIER_LOGGED[cls] = tier
         val process = try {
             Application.getProcessName() ?: "?"
         } catch (t: Throwable) {
             "?"
         }
         module.logd(
-            Log.INFO, MainModule.TAG,
+            Log.WARN, MainModule.TAG,
             "沉浸分级：$cls [进程 $process] -> $tier，导航条颜色=#" +
                 Integer.toHexString(activity.window?.navigationBarColor ?: 0)
         )
@@ -141,16 +213,17 @@ class GeneralHook(private val module: MainModule) {
      * onResume 当场补的沉浸会被盖掉；延迟 400ms 再补一次全量沉浸。
      */
     private fun scheduleAppletReapply(activity: Activity) {
-        if (!isAppletLike(activity)) {
+        // v0.10.4：含 WebView 的页面也排一次——onResume 时 decor 可能
+        // 还没量出尺寸，全屏判定要等布局完成后再判一次。
+        if (!isAppletLike(activity) && !containsWebView(activity)) {
             return
         }
         try {
             activity.window?.decorView?.postDelayed({
                 if (!activity.isFinishing && !activity.isDestroyed) {
-                    registerAppletWindow(activity)
-                    LiquidGlassInstaller.applyImmersive(activity)
+                    applyImmersiveGraded(activity)
                     module.logd(
-                        Log.INFO, MainModule.TAG,
+                        Log.WARN, MainModule.TAG,
                         "小程序沉浸延迟补强：${activity.javaClass.name}"
                     )
                 }
@@ -189,7 +262,7 @@ class GeneralHook(private val module: MainModule) {
                 ) {
                     if (GUARD_LOGGED_WINDOWS.add(window)) {
                         module.logd(
-                            Log.INFO, MainModule.TAG,
+                            Log.WARN, MainModule.TAG,
                             "小程序导航条颜色重置已拦截：$owner 试图设为 #" +
                                 Integer.toHexString(color) + "，已改透明"
                         )
@@ -199,7 +272,7 @@ class GeneralHook(private val module: MainModule) {
                     chain.proceed()
                 }
             }
-            module.logd(Log.INFO, MainModule.TAG, "✔ 小程序导航条颜色守卫 Hook 已安装（fork 定制）")
+            module.logd(Log.WARN, MainModule.TAG, "✔ 小程序导航条颜色守卫 Hook 已安装（fork 定制）")
         } catch (t: Throwable) {
             module.logd(Log.ERROR, MainModule.TAG, "✘ 小程序导航条颜色守卫 Hook 失败", t)
         }
@@ -368,8 +441,8 @@ class GeneralHook(private val module: MainModule) {
             "applet", "miniprogram", "miniapp", "finclip", "finogeeks",
             "weapp", "wxapp"
         )
-        private val TIER_LOGGED_CLASSES: MutableSet<String> =
-            Collections.synchronizedSet(HashSet())
+        private val TIER_LOGGED: MutableMap<String, String> =
+            Collections.synchronizedMap(HashMap())
         private val APPLET_WINDOWS: MutableMap<Window, String> =
             Collections.synchronizedMap(WeakHashMap())
         private val GUARD_LOGGED_WINDOWS: MutableSet<Window> =
