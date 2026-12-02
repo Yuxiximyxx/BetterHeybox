@@ -3,23 +3,29 @@ package com.better.heybox.hooks
 import android.app.Activity
 import android.app.Application
 import android.content.pm.PackageInfo
+import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import android.view.Window
 import android.widget.Toast
 import com.better.heybox.App
 import com.better.heybox.ForegroundTracker
 import com.better.heybox.LogRecorder
 import com.better.heybox.MainModule
+import com.better.heybox.liquidglass.GlassConfig
 import com.better.heybox.liquidglass.LiquidGlassInstaller
 import com.better.heybox.liquidglass.WindowImmersiveController
 import java.lang.reflect.Method
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class GeneralHook(private val module: MainModule) {
 
     fun install(cl: ClassLoader) {
         hookFullImmersive(cl)
+        hookNavBarColorGuard(cl)
         hookImageViewerDialog(cl)
         hookVersionNotice(cl)
         hookUpdateBlocking(cl)
@@ -57,7 +63,10 @@ class GeneralHook(private val module: MainModule) {
             module.hook(onResume).intercept { chain ->
                 val result = chain.proceed()
                 val activity = chain.instanceOrNull as? Activity
-                if (activity != null) applyImmersiveGraded(activity)
+                if (activity != null) {
+                    applyImmersiveGraded(activity)
+                    scheduleAppletReapply(activity)
+                }
                 result
             }
             val onFocus = activityClass.getDeclaredMethod(
@@ -83,11 +92,116 @@ class GeneralHook(private val module: MainModule) {
             return
         }
         val name = activity.javaClass.name.lowercase()
+        val appletLike = APPLET_KEYWORDS.any { name.contains(it) }
         val mediaLike = MEDIA_KEYWORDS.any { name.contains(it) }
-        if (mediaLike) {
+        if (appletLike) {
+            // fork 定制（v0.10.3）：小程序页与主界面同级做全量沉浸。
+            // 小程序容器（WebView 壳）走轻量沉浸时内容不往导航条下铺，
+            // 底部呈实色带；全量版透明导航条 + 清导航条 inset 才铺到底。
+            registerAppletWindow(activity)
+            LiquidGlassInstaller.applyImmersive(activity)
+        } else if (mediaLike) {
             LiquidGlassInstaller.applyImmersive(activity)
         } else {
             LiquidGlassInstaller.applyImmersiveLite(activity)
+        }
+        logTierOnce(activity, appletLike, mediaLike)
+    }
+
+    private fun isAppletLike(activity: Activity): Boolean {
+        val name = activity.javaClass.name.lowercase()
+        return APPLET_KEYWORDS.any { name.contains(it) }
+    }
+
+    /** 每个 Activity 类只打一次分级结果，方便从日志定位小程序宿主类名。 */
+    private fun logTierOnce(activity: Activity, appletLike: Boolean, mediaLike: Boolean) {
+        val cls = activity.javaClass.name
+        if (!TIER_LOGGED_CLASSES.add(cls)) {
+            return
+        }
+        val tier = when {
+            appletLike -> "全量(小程序)"
+            mediaLike -> "全量(媒体页)"
+            else -> "轻量"
+        }
+        val process = try {
+            Application.getProcessName() ?: "?"
+        } catch (t: Throwable) {
+            "?"
+        }
+        module.logd(
+            Log.INFO, MainModule.TAG,
+            "沉浸分级：$cls [进程 $process] -> $tier，导航条颜色=#" +
+                Integer.toHexString(activity.window?.navigationBarColor ?: 0)
+        )
+    }
+
+    /**
+     * fork 定制（v0.10.3）：小程序容器常在页面加载完成后才重置窗口，
+     * onResume 当场补的沉浸会被盖掉；延迟 400ms 再补一次全量沉浸。
+     */
+    private fun scheduleAppletReapply(activity: Activity) {
+        if (!isAppletLike(activity)) {
+            return
+        }
+        try {
+            activity.window?.decorView?.postDelayed({
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    registerAppletWindow(activity)
+                    LiquidGlassInstaller.applyImmersive(activity)
+                    module.logd(
+                        Log.INFO, MainModule.TAG,
+                        "小程序沉浸延迟补强：${activity.javaClass.name}"
+                    )
+                }
+            }, 400L)
+        } catch (t: Throwable) {
+            module.logd(Log.WARN, MainModule.TAG, "小程序沉浸延迟补强排期失败", t)
+        }
+    }
+
+    private fun registerAppletWindow(activity: Activity) {
+        try {
+            val window = activity.window ?: return
+            APPLET_WINDOWS[window] = activity.javaClass.name
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    /**
+     * fork 定制（v0.10.3）：导航条颜色守卫。小程序框架会在沉浸生效后
+     * 把自己窗口的导航条颜色重置成实色（页面加载/焦点变化时），这里
+     * hook Window.setNavigationBarColor：已登记的小程序窗口在沉浸开关
+     * 开启时试图设非透明色，一律改透明并打一行日志（含宿主类名）。
+     */
+    private fun hookNavBarColorGuard(cl: ClassLoader) {
+        try {
+            val windowClass = Class.forName("android.view.Window", false, cl)
+            val setter = windowClass.getDeclaredMethod(
+                "setNavigationBarColor", Int::class.javaPrimitiveType
+            )
+            module.hook(setter).intercept { chain ->
+                val window = chain.instanceOrNull as? Window
+                val color = chain.arg(0) as? Int
+                val owner = if (window != null) APPLET_WINDOWS[window] else null
+                if (window != null && owner != null && color != null &&
+                    color != Color.TRANSPARENT && GlassConfig.immersiveGestureNavigation
+                ) {
+                    if (GUARD_LOGGED_WINDOWS.add(window)) {
+                        module.logd(
+                            Log.INFO, MainModule.TAG,
+                            "小程序导航条颜色重置已拦截：$owner 试图设为 #" +
+                                Integer.toHexString(color) + "，已改透明"
+                        )
+                    }
+                    chain.proceed(arrayOf<Any?>(Color.TRANSPARENT))
+                } else {
+                    chain.proceed()
+                }
+            }
+            module.logd(Log.INFO, MainModule.TAG, "✔ 小程序导航条颜色守卫 Hook 已安装（fork 定制）")
+        } catch (t: Throwable) {
+            module.logd(Log.ERROR, MainModule.TAG, "✘ 小程序导航条颜色守卫 Hook 失败", t)
         }
     }
 
@@ -250,6 +364,16 @@ class GeneralHook(private val module: MainModule) {
         private val MEDIA_KEYWORDS = listOf(
             "image", "photo", "preview", "gallery", "media", "picture", "browse"
         )
+        private val APPLET_KEYWORDS = listOf(
+            "applet", "miniprogram", "miniapp", "finclip", "finogeeks",
+            "weapp", "wxapp"
+        )
+        private val TIER_LOGGED_CLASSES: MutableSet<String> =
+            Collections.synchronizedSet(HashSet())
+        private val APPLET_WINDOWS: MutableMap<Window, String> =
+            Collections.synchronizedMap(WeakHashMap())
+        private val GUARD_LOGGED_WINDOWS: MutableSet<Window> =
+            Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
         private val VERSION_NOTICE_SHOWN = AtomicBoolean(false)
         private val DOWNGRADE_NOTICE_SHOWN = AtomicBoolean(false)
         private val UPDATE_NOTICE_SHOWN = AtomicBoolean(false)
